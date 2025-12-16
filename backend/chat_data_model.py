@@ -1,9 +1,10 @@
 import uuid
 from datetime import datetime
-import json
+import os
 from flask import jsonify
 from shared.utils import _to_json_primitive
 from shared.utils import get_user_id
+
 # Global variables that will be set by the main app
 db = None
 ChatHistory = None
@@ -11,10 +12,12 @@ ChatSession = None
 ToolUsage = None
 ToolDefinition = None
 ChatHistoryManager = None
+AgentDefinition = None
+AgentTrace = None
 
 def init_chat_db(database):
     """Initialize the database reference and create models"""
-    global db, ChatHistory, ChatSession, ToolUsage, ToolDefinition, ChatHistoryManager, AgentDefinition
+    global db, ChatHistory, ChatSession, ToolUsage, ToolDefinition, ChatHistoryManager, AgentDefinition, AgentTrace
     db = database
 
     # Helper function to convert model instances to dictionaries
@@ -35,17 +38,49 @@ def init_chat_db(database):
         description = db.Column(db.Text)
         llm_config = db.Column(db.JSON, nullable=False)
         prompt_template = db.Column(db.Text, nullable=False)
+        created_at = db.Column(db.DateTime, default=datetime.now())
 
         def to_dict(self):
             return to_dict_helper(self)
-
+        
+    class AgentTrace(db.Model):
+        """Track agent routing and execution in multi-agent scenarios"""
+        __tablename__ = 'agent_traces'
+        trace_step_id = db.Column(db.String(255), primary_key=True, default=lambda: f"step_{uuid.uuid4()}")
+        session_id = db.Column(db.String(255), db.ForeignKey('chat_sessions.session_id'), nullable=False)
+        trace_id = db.Column(db.String(255), nullable=False)
+        user_id = db.Column(db.String(255), nullable=False)
+        
+        # Multi-agent specific fields
+        from_agent = db.Column(db.String(255))  # Which coordinator routed this
+        current_agent = db.Column(db.String(255))       # Which agent was selected
+        # routing_reason = db.Column(db.Text)             # Why this agent was chosen
+        # task_type = db.Column(db.String(100))          # Type of task (account, transaction, support)
+        
+        # Execution tracking
+        step_order = db.Column(db.Integer, default=1)
+        execution_duration_ms = db.Column(db.Integer)
+        
+        # Result tracking
+        success = db.Column(db.Boolean, default=True)
+        error_message = db.Column(db.Text)
+        
+        def to_dict(self):
+            return to_dict_helper(self)
+        
     class ChatSession(db.Model):
         __tablename__ = 'chat_sessions'
         session_id = db.Column(db.String(255), primary_key=True, default=lambda: f"session_{uuid.uuid4()}")
         user_id = db.Column(db.String(255), nullable=False)
         title = db.Column(db.String(500))
+        
+        # Multi-agent session tracking
+        total_agents_used = db.Column(db.Integer, default=0)
+        agent_names_used = db.Column(db.JSON, default=[])  # List of agent names used in this session
+        
         created_at = db.Column(db.DateTime, default=datetime.now())
         updated_at = db.Column(db.DateTime, default=datetime.now(), onupdate=datetime.now())
+        session_duration_ms = db.Column(db.Integer, default=0)  # in milliseconds
 
         def to_dict(self):
             return to_dict_helper(self)
@@ -77,6 +112,9 @@ def init_chat_db(database):
         tool_message = db.Column(db.Text)
         status = db.Column(db.String(50))
         
+        # Multi-agent context
+        executing_agent = db.Column(db.String(255))  # Which agent executed this tool
+        
         # Additional tracking fields
         tokens_used = db.Column(db.Integer)
 
@@ -86,10 +124,15 @@ def init_chat_db(database):
     class ChatHistory(db.Model):
         __tablename__ = 'chat_history'
         message_id = db.Column(db.String(255), primary_key=True, default=lambda: f"msg_{uuid.uuid4()}")
-        session_id = db.Column(db.String(255), db.ForeignKey('chat_sessions.session_id'))
+        session_id = db.Column(db.String(255), nullable=False)
         trace_id = db.Column(db.String(255), nullable=False)
         user_id = db.Column(db.String(255), nullable=False)
+
+        # Multi-agent tracking
         agent_id = db.Column(db.String(255), nullable=True)
+        agent_name = db.Column(db.String(255))       # Name of the agent
+        routing_step = db.Column(db.Integer)         # Step in multi-agent flow
+
         message_type = db.Column(db.String(50), nullable=False)  # 'human', 'ai', 'system', 'tool_call', 'tool_result'
         content = db.Column(db.Text)
 
@@ -111,6 +154,7 @@ def init_chat_db(database):
 
         def to_dict(self):
             return to_dict_helper(self)
+        
 
     # --- Chat History Management Class ---
     class ChatHistoryManager:
@@ -131,6 +175,382 @@ def init_chat_db(database):
                 print("-----------------> New chat session created: ", session.session_id)
                 db.session.add(session)
                 db.session.commit()
+
+        def get_or_create_agent_definition(self,agent_name: str,
+                                   description: str = None, llm_config: dict = None,
+                                   prompt_template: str = None) -> str:
+            """
+            Get existing agent definition or create a new one on-the-fly
+            Returns: agent_id
+            """
+            try:
+                existing = AgentDefinition.query.filter_by(name=agent_name).first()
+                
+                if existing:
+                    return existing.agent_id
+                
+                # Create new agent definition dynamically
+                default_llm_config = llm_config or {
+                    "model": os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4.1"),
+                    "temperature": 0.1
+                }
+                
+                default_description = description or f"Dynamically discovered agent: {agent_name}"
+                default_prompt = prompt_template or f"You are {agent_name} agent in a multi-agent banking system."
+                
+                new_agent = AgentDefinition(
+                    name=agent_name,
+                    description=default_description,
+                    llm_config=default_llm_config,
+                    prompt_template=default_prompt
+                )
+                
+                db.session.add(new_agent)
+                db.session.commit()
+                
+                print(f"[AUTO-REGISTER] Created agent definition for: {agent_name}")
+                return new_agent.agent_id
+                
+            except Exception as e:
+                print(f"[ERROR] Failed to get/create agent definition for {agent_name}: {e}")
+                db.session.rollback()
+                return None
+
+
+        def get_or_create_tool_definition(self, tool_name: str,
+                                        description: str = None, input_schema: dict = None) -> str:
+            """
+            Get existing tool definition or create a new one on-the-fly
+            Returns: tool_id
+            """
+            try:
+                existing = ToolDefinition.query.filter_by(name=tool_name).first()
+                
+                if existing:
+                    return existing.tool_id
+                
+                # Create new tool definition dynamically
+                default_description = description or f"Dynamically discovered tool: {tool_name}"
+                default_schema = input_schema or {"type": "object", "properties": {}}
+                
+                new_tool = ToolDefinition(
+                    name=tool_name,
+                    description=default_description,
+                    input_schema=default_schema,
+                    version='1.0.0',
+                    is_active=True
+                )
+                
+                db.session.add(new_tool)
+                db.session.commit()
+                
+                print(f"[AUTO-REGISTER] Created tool definition for: {tool_name}")
+                return new_tool.tool_id
+                
+            except Exception as e:
+                print(f"[ERROR] Failed to get/create tool definition for {tool_name}: {e}")
+                db.session.rollback()
+                return None
+
+        def add_multi_agent_trace(self, serialized_messages: list[str], trace_duration: int, 
+                                 event_times: list = [], nodes_list: list = []):
+            """Add all messages in a multi-agent trace to the chat history"""
+            trace_id = str(uuid.uuid4())
+            print(f"New multi-agent trace_id generated: {trace_id}")
+            
+            id_list = []
+            prev_agent = "system"
+            skip_n = 0
+            for i in range(len(serialized_messages)):
+                trace_step_msg = _to_json_primitive(serialized_messages[i])
+                agent_name = nodes_list[i]
+                step_duration = event_times[i]*1000 # convert to milliseconds
+                print("step_duration:", step_duration)
+                step_number = i + 1
+                """Log agent routing decisions"""
+                self._log_agent_routing(trace_id=trace_id, step_number=step_number,
+                                        from_agent = prev_agent, current_agent=agent_name,
+                                        execution_duration_ms=step_duration)
+                if(prev_agent=="system" and len(trace_step_msg)>2):  # for future traces, this escapes redundant history message logging
+                    skip_n = len(trace_step_msg)-2 
+
+                trace_step_msg_cut = trace_step_msg[skip_n:]
+                for msg in trace_step_msg_cut:
+                    print("-----------------> Adding messages for trace_id:", trace_id)
+                    print(msg['__class__'])        
+                    if msg['__class__'] == 'HumanMessage':
+                        message_id = msg['id']
+                        print("human message id:", message_id)
+                        if(message_id not in id_list):
+                            print(f"Adding human message to chat history from agent: {agent_name}")
+                            self.add_human_message(message = msg, trace_id=trace_id, routing_step=0)
+                            id_list.append(message_id)                      
+                    elif msg['__class__'] == 'AIMessage':
+                        message_id = msg['id']
+                        print("AI message id:", message_id)
+                        if msg.get("response_metadata", {}).get("finish_reason") != "tool_calls":
+                            if(message_id not in id_list):
+                                print(f"Adding AI message to chat history from agent: {agent_name}")
+                                self.add_ai_message(message = msg, trace_id=trace_id, step_duration=step_duration, agent_name=agent_name, routing_step=step_number)
+                                id_list.append(message_id)    
+                        else:
+                            print(f"Adding tool call message to chat history from agent: {agent_name}")
+                            tool_call_dict = self.add_tool_call_message( message=msg, trace_id=trace_id, agent_name=agent_name, routing_step=step_number)
+                    elif msg['__class__'] == "ToolMessage":
+                        print(f"Adding tool results message to chat history for agent: {agent_name}")
+                        tool_result_dict = self.add_tool_result_message( message=msg, trace_id=trace_id, agent_name=agent_name, routing_step=step_number)
+                        if 'tool_call_dict' in locals():
+                            tool_call_dict.update(tool_result_dict)
+                            self.log_tool_usage(tool_info=tool_call_dict, trace_id=trace_id, agent_name=agent_name)
+                    prev_agent = agent_name
+                self.update_session_stats(agent_name)
+            return "All multi-agent trace messages added..."           
+
+        def _log_agent_routing(self, trace_id: str, step_number:str, 
+                               from_agent :str, current_agent: str,
+                                execution_duration_ms: int):
+            """Log agent routing decisions"""
+            agent_trace = AgentTrace(
+                session_id=self.session_id,
+                trace_id=trace_id,
+                user_id=self.user_id,
+                step_order=step_number,
+                from_agent=from_agent,
+                current_agent=current_agent,
+                execution_duration_ms=execution_duration_ms
+            )
+            db.session.add(agent_trace)
+            db.session.commit()  
+        def add_human_message(self, message: dict, trace_id: str, routing_step: int):
+            """Add the human message to chat history"""
+            entry_message = ChatHistory(
+                message_id=message['id'],
+                session_id=self.session_id,
+                user_id=self.user_id,
+                trace_id=trace_id,
+                message_type="human",
+                content=message['content'],
+                routing_step=routing_step
+            )
+            db.session.add(entry_message)
+            db.session.commit()
+            print("Human message added to chat history:", message["id"])
+            return entry_message
+
+        def add_ai_message(self, message: dict, trace_id: str, step_duration: int,
+                           agent_name: str = None, routing_step: int = 1):
+            """Add the AI agent message to chat history"""
+            agent_id = None
+            # print(message)
+          
+            if agent_name!="system":
+                # Auto-create agent if doesn't exist
+                agent_id = self.get_or_create_agent_definition(
+                    agent_name=agent_name
+                )
+
+
+            entry_message = ChatHistory(
+                message_id=message["id"],
+                session_id=self.session_id,
+                user_id=self.user_id,
+                agent_id = agent_id,
+                agent_name = agent_name,
+                trace_id=trace_id,
+                message_type="ai",
+                content=message["content"],
+                routing_step=routing_step,
+                total_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('total_tokens'),
+                completion_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('completion_tokens'),
+                prompt_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('prompt_tokens'),
+                model_name=message.get("response_metadata", {}).get('model_name'),
+                content_filter_results=message.get("response_metadata", {}).get("prompt_filter_results", [{}])[0].get("content_filter_results"),
+                finish_reason=message.get("response_metadata", {}).get("finish_reason"),
+                response_time_ms=step_duration
+            )
+            db.session.add(entry_message)
+            db.session.commit()
+            print("AI message added to chat history:", message["id"])
+            return entry_message
+
+        def add_tool_call_message(self, message: dict, trace_id: str, agent_name: str, routing_step: int):
+            """Log a tool call"""
+            agent_id = None
+            if agent_name!="system":
+                # Auto-create agent if doesn't exist
+                agent_id = self.get_or_create_agent_definition(
+                    agent_name=agent_name
+                )
+
+            tool_name = message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('function', {}).get("name")
+
+
+            # Auto-create tool if doesn't exist
+            tool_id = self.get_or_create_tool_definition(
+                tool_name=tool_name,
+                description=f"Tool used by {agent_name or 'unknown agent'}"
+            )
+            # print("**********************************")
+            # print("tool id:", tool_id)
+            # print("agent id:", agent_id)
+
+            entry_message = ChatHistory(
+                message_id=message["id"],
+                session_id=self.session_id,
+                user_id=self.user_id,
+                agent_id=agent_id,
+                agent_name=agent_name,
+                trace_id=trace_id,
+                message_type='tool_call',
+                routing_step=routing_step,
+                tool_id=tool_id,
+                tool_call_id=message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('id'),
+                tool_name=tool_name,
+                total_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('total_tokens'),
+                completion_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('completion_tokens'),
+                prompt_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('prompt_tokens'),
+                tool_input=message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('function', {}).get("arguments"),
+                model_name=message.get("response_metadata", {}).get('model_name'),
+                content_filter_results=message.get("response_metadata", {}).get("prompt_filter_results", [{}])[0].get("content_filter_results"),
+                finish_reason=message.get("response_metadata", {}).get("finish_reason")
+            )
+            db.session.add(entry_message)
+            db.session.commit()
+            print("Tool call message added to chat history:", message["id"])
+            return {
+                "tool_call_id": message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('id'),
+                "tool_id": tool_id,
+                "tool_name": tool_name,
+                "tool_input": message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('function', {}).get("arguments"),
+                "total_tokens": message.get("response_metadata", {}).get("token_usage", {}).get('total_tokens'),
+            }
+        
+        def add_tool_result_message(self, message: dict, trace_id: str, agent_name: str, routing_step: int):
+            """Log a tool result"""
+            tool_name = message["name"]
+                # Auto-create tool if doesn't exist
+            agent_id = None
+            if agent_name!="system":
+                # Auto-create agent if doesn't exist
+                agent_id = self.get_or_create_agent_definition(
+                    agent_name=agent_name
+                )
+            tool_id = self.get_or_create_tool_definition(
+                tool_name=tool_name,
+                description=f"Tool used by {agent_name or 'unknown agent'}"
+            )
+            entry_message = ChatHistory(
+                session_id=self.session_id,
+                user_id=self.user_id,
+                message_id=message.get("id", str(uuid.uuid4())),
+                tool_id=tool_id,
+                tool_call_id=message["tool_call_id"],
+                trace_id=trace_id,
+                agent_id=agent_id,
+                agent_name=agent_name,
+                routing_step=routing_step,
+                tool_name=message["name"],
+                message_type='tool_result',
+                content="",
+                tool_output=message["content"],
+            )
+            db.session.add(entry_message)
+            db.session.commit()
+            print("Tool result message added to chat history:", message["id"])
+            return {"tool_output": message["content"], "status": message["status"]}
+        
+        def update_session_timestamp(self):
+            """Update the session's updated_at timestamp"""
+            session = ChatSession.query.filter_by(session_id=self.session_id).first()
+            if session:
+                session.updated_at = datetime.now()
+                db.session.commit()
+                print("Session timestamp updated:", self.session_id)
+
+        def update_session_stats(self, agent_name: str):
+            """Update session statistics for multi-agent usage"""
+            session = ChatSession.query.filter_by(session_id=self.session_id).first()
+            if session:
+                session.updated_at = datetime.now()
+
+                dt1 = session.created_at
+                dt2 = session.updated_at
+                session.session_duration_ms = int((dt2 - dt1).total_seconds() * 1000)
+                agent_names = list(session.agent_names_used) or []
+                if agent_name not in agent_names:
+                    agent_names.append(agent_name)
+                    session.agent_names_used = agent_names 
+                    session.total_agents_used = session.total_agents_used + 1 if session.total_agents_used else 1
+                
+                db.session.commit()
+                print(f"Session stats updated. Total agents used: {session.total_agents_used}")
+     
+        def log_tool_usage(self, tool_info: dict, trace_id: str, agent_name: str):
+            """Log detailed tool usage metrics"""
+            existing = ToolUsage.query.filter_by(tool_call_id=tool_info.get("tool_call_id")).first()
+            tool_msg = ''
+            if isinstance(tool_info.get("tool_output"), dict):
+                tool_msg = tool_info.get("tool_output").get('message', '')
+            else:
+                tool_msg = str(tool_info.get("tool_output"))
+            if "error" in str(tool_info.get("tool_output")).lower():
+                tool_call_status = "Errored"
+            else:
+                tool_call_status = "Healthy"
+
+            if not tool_info.get("tool_id"):
+                tool_name = tool_info.get("tool_name", "unknown_tool")
+                tool_id = self.get_or_create_tool_definition(
+                    tool_name=tool_name,
+                    description=f"Tool used by {agent_name}"
+                )
+                tool_info["tool_id"] = tool_id
+                
+                if not tool_id:
+                    print(f"[ChatHistoryManager] WARNING: Failed to create tool definition for {tool_name}. Skipping ToolUsage logging.")
+                    return
+            if existing:
+                existing.tool_output = tool_info.get("tool_output")
+                existing.trace_id = trace_id
+                existing.session_id = self.session_id
+                existing.tool_id = tool_info.get("tool_id")
+                existing.tool_name = tool_info.get("tool_name")
+                existing.tool_input = tool_info.get("tool_input")
+                existing.tool_output = tool_info.get("tool_output")
+                existing.tool_message = tool_msg
+                existing.status = tool_call_status
+                existing.tokens_used = tool_info.get("total_tokens")
+                existing.executing_agent = agent_name
+
+                db.session.commit()
+            else:
+                tool_usage = ToolUsage(
+                    session_id=self.session_id,
+                    trace_id=trace_id,
+                    tool_call_id=tool_info.get("tool_call_id"),
+                    tool_id=tool_info.get("tool_id"),
+                    tool_name=tool_info.get("tool_name"),
+                    tool_input=tool_info.get("tool_input"),
+                    tool_output=tool_info.get("tool_output"),
+                    tool_message=tool_msg,
+                    status=tool_call_status,
+                    tokens_used=tool_info.get("total_tokens"),
+                    executing_agent=agent_name
+                )
+                db.session.add(tool_usage)
+                db.session.commit()
+            return
+
+        def get_conversation_history(self, limit: int = 50):
+            """Retrieve conversation history for this session"""
+            messages = db.session.query(ChatHistory.trace_id, ChatHistory.message_type, ChatHistory.content, ChatHistory.trace_end).filter_by(
+                session_id=self.session_id
+            ).order_by(ChatHistory.trace_end.desc()).limit(limit).all()
+            
+            # Note: messages will be tuples, not model objects, so you'll need to handle differently
+            return [{"trace_id": msg[0], "message_type": msg[1], "content": msg[2], "trace_end": msg[3]} for msg in reversed(messages)]
+        
+        ######################################### OLD METHOD FOR SINGLE AGENT #########################################
         def add_trace_messages(self, serialized_messages: str, 
                                trace_duration: int):
             """Add all messages in a trace to the chat history"""
@@ -155,159 +575,8 @@ def init_chat_db(database):
             res = "All trace messages added..."
             self.update_session_timestamp()
             return res
-        def add_human_message(self, message: dict, trace_id: str):
-            """Add the human message to chat history"""
-            entry_message = ChatHistory(
-                session_id=self.session_id,
-                user_id=self.user_id,
-                trace_id=trace_id,
-                message_id = str(uuid.uuid4()),
-                message_type="human",
-                content=message['content'],
-            )
-            db.session.add(entry_message)
-            db.session.commit()
-            print("Human message added to chat history:", message["id"])
-            return entry_message
-
-        def add_ai_message(self, message: dict, trace_id: str, trace_duration: int):
-            """Add the AI agent message to chat history"""
-            agent_id = None
-            if "name" in message:
-                agent_id = db.session.query(AgentDefinition.agent_id).filter_by(name=message["name"]).scalar()
-            entry_message = ChatHistory(
-                session_id=self.session_id,
-                user_id=self.user_id,
-                agent_id = agent_id,
-                message_id = message["id"],
-                trace_id=trace_id,
-                message_type="ai",
-                content=message["content"],
-                total_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('total_tokens'),
-                completion_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('completion_tokens'),
-                prompt_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('prompt_tokens'),
-                model_name=message.get("response_metadata", {}).get('model_name'),
-                content_filter_results=message.get("response_metadata", {}).get("prompt_filter_results", [{}])[0].get("content_filter_results"),
-                finish_reason=message.get("response_metadata", {}).get("finish_reason"),
-                response_time_ms=trace_duration,
-            )
-            db.session.add(entry_message)
-            db.session.commit()
-            print("AI message added to chat history:", message["id"])
-            return entry_message
-
-        def add_tool_call_message(self, message: dict, trace_id: str):
-            """Log a tool call"""
-            agent_id = None
-            if "name" in message:
-                agent_id = db.session.query(AgentDefinition.agent_id).filter_by(name=message["name"]).scalar()
-            tool_name = message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('function', {}).get("name")
-            tool_id = db.session.query(ToolDefinition.tool_id).filter_by(name=tool_name).scalar()
-
-            entry_message = ChatHistory(
-                session_id=self.session_id,
-                user_id=self.user_id,
-                agent_id=agent_id,
-                trace_id=trace_id,
-                message_type='tool_call',
-                tool_id = tool_id,
-                tool_call_id=message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('id'),
-                tool_name=tool_name,
-                total_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('total_tokens'),
-                completion_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('completion_tokens'),
-                prompt_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('prompt_tokens'),
-                tool_input=message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('function', {}).get("arguments"),
-                model_name=message.get("response_metadata", {}).get('model_name'),
-                content_filter_results=message.get("response_metadata", {}).get("prompt_filter_results", [{}])[0].get("content_filter_results"),
-                finish_reason=message.get("response_metadata", {}).get("finish_reason"),
-            )
-            db.session.add(entry_message)
-            db.session.commit()
-            print("Tool call message added to chat history:", message["id"])
-            return {"tool_call_id": message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('id'),
-                    "tool_id": tool_id, "tool_name": tool_name,
-                    "tool_input": message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('function', {}).get("arguments"),
-                    "total_tokens": message.get("response_metadata", {}).get("token_usage", {}).get('total_tokens')}
-
-        def add_tool_result_message(self, message: dict, trace_id: str):
-            """Log a tool result"""
-            tool_name = message["name"]
-            tool_id = db.session.query(ToolDefinition.tool_id).filter_by(name=tool_name).scalar()
-            entry_message = ChatHistory(
-                session_id=self.session_id,
-                user_id=self.user_id,
-                message_id=message["id"],
-                tool_id=tool_id,
-                tool_call_id=message["tool_call_id"],
-                trace_id=trace_id,
-                tool_name=message["name"],
-                message_type='tool_result',
-                content="",
-                tool_output=message["content"],
-            )
-            db.session.add(entry_message)
-            db.session.commit()
-            print("Tool result message added to chat history:", message["id"])
-            return {"tool_output": message["content"], "status": message["status"]}
+        ###################################################################################################################
         
-        def update_session_timestamp(self):
-            """Update the session's updated_at timestamp"""
-            session = ChatSession.query.filter_by(session_id=self.session_id).first()
-            if session:
-                session.updated_at = datetime.now()
-                db.session.commit()
-                print("Session timestamp updated:", self.session_id)
-     
-        def log_tool_usage(self, tool_info: dict, trace_id: str):
-            """Log detailed tool usage metrics"""
-            existing = ToolUsage.query.filter_by(tool_call_id=tool_info.get("tool_call_id")).first()
-            tool_msg = ''
-            if(type(tool_info.get("tool_output")) is dict):
-                tool_msg = tool_info.get("tool_output").get('message', '')
-            else:
-                tool_msg = str(tool_info.get("tool_output"))
-            if("error" in str(tool_info.get("tool_output")).lower()):
-                tool_call_status = "Errored"
-            else:
-                tool_call_status = "Healthy"
-
-            if existing:
-                existing.tool_output = tool_info.get("tool_output")
-                existing.trace_id = trace_id
-                existing.session_id = self.session_id
-                existing.tool_id = tool_info.get("tool_id") 
-                existing.tool_name = tool_info.get("tool_name") 
-                existing.tool_input = tool_info.get("tool_input") 
-                existing.tool_output = tool_info.get("tool_output") 
-                existing.tool_message = tool_msg
-                existing.status = tool_call_status
-                existing.tokens_used = tool_info.get("total_tokens")
-                db.session.commit()
-            else:
-                tool_usage = ToolUsage(
-                    session_id=self.session_id,
-                    trace_id=trace_id,
-                    tool_call_id=tool_info.get("tool_call_id"),
-                    tool_id=tool_info.get("tool_id"),
-                    tool_name=tool_info.get("tool_name"),
-                    tool_input=tool_info.get("tool_input"),
-                    tool_output=tool_info.get("tool_output"),
-                    tool_message=tool_msg,
-                    status=tool_call_status,
-                    tokens_used=tool_info.get("total_tokens")
-                )
-                db.session.add(tool_usage)
-                db.session.commit()
-            return 
-
-        def get_conversation_history(self, limit: int = 50):
-            """Retrieve conversation history for this session"""
-            messages = db.session.query(ChatHistory.trace_id, ChatHistory.message_type, ChatHistory.content, ChatHistory.trace_end).filter_by(
-                session_id=self.session_id
-            ).order_by(ChatHistory.trace_end.desc()).limit(limit).all()
-            
-            # Note: messages will be tuples, not model objects, so you'll need to handle differently
-            return [{"trace_id": msg[0], "message_type": msg[1], "content": msg[2], "trace_end": msg[3]} for msg in reversed(messages)]
 
     # Make classes available globally in this module
     globals()['ChatHistory'] = ChatHistory
@@ -315,7 +584,7 @@ def init_chat_db(database):
     globals()['ToolUsage'] = ToolUsage
     globals()['ToolDefinition'] = ToolDefinition
     globals()['ChatHistoryManager'] = ChatHistoryManager
-
+    globals()['AgentTrace'] = AgentTrace
 
 def handle_chat_sessions(request):
     """Handle chat sessions GET and POST requests"""
@@ -337,126 +606,143 @@ def handle_chat_sessions(request):
         return jsonify(session.to_dict()), 201
 
 
-
 def clear_chat_history():
     """Clear all chat history data - USE WITH CAUTION"""
     try:
-        # Delete in order to respect foreign key constraints
-        ToolUsage.query.delete()
-        ChatHistory.query.delete()
-        ChatSession.query.delete()
-
+        db.session.query(ChatHistory).delete()
+        db.session.query(ToolUsage).delete()
+        db.session.query(AgentTrace).delete()
         db.session.commit()
-        return jsonify({"message": "All chat history cleared successfully"}), 200
-        
+        return jsonify({"message": "All chat history and agent traces cleared"}), 200
     except Exception as e:
         db.session.rollback()
-        return jsonify({"error": f"Failed to clear chat history: {str(e)}"}), 500
+        return jsonify({"error": str(e)}), 500
 
 def clear_session_data(session_id):
     """Clear chat history for a specific session"""
     try:
-        # Delete in order to respect foreign key constraints
-        ToolUsage.query.filter_by(session_id=session_id).delete()
-        ChatHistory.query.filter_by(session_id=session_id).delete()
-        ChatSession.query.filter_by(session_id=session_id).delete()
-        
+        db.session.query(ChatHistory).filter_by(session_id=session_id).delete()
+        db.session.query(ToolUsage).filter_by(session_id=session_id).delete()
+        db.session.query(AgentTrace).filter_by(session_id=session_id).delete()
+        db.session.query(ChatSession).filter_by(session_id=session_id).delete()
         db.session.commit()
-        return jsonify({"message": f"Session {session_id} data cleared successfully"}), 200
-        
+        return jsonify({"message": f"Session {session_id} cleared"}), 200
     except Exception as e:
         db.session.rollback()
-        return jsonify({"error": f"Failed to clear session data: {str(e)}"}), 500
+        return jsonify({"error": str(e)}), 500
+
 def initialize_tool_definitions():
-    """Initialize tool definitions in the database"""
-    tools_data = [
+    """Initialize tool definitions for multi-agent banking system"""
+    tools = [
         {
-            "name": "get_user_accounts",
+            "name": "get_user_accounts_tool",
             "description": "Retrieves all accounts for a given user",
-            "input_schema": {"type": "object", "properties": {}},
-            "cost_per_call_cents": 0
+            "input_schema": {"user_id": "string"}
         },
         {
-            "name": "get_transactions_summary",
-            "description": "Provides spending summary with time period and account filters",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "time_period": {"type": "string"},
-                    "account_name": {"type": "string"}
-                }
-            },
-            "cost_per_call_cents": 0
+            "name": "create_new_account_tool", 
+            "description": "Creates a new bank account for the user",
+            "input_schema": {"user_id": "string", "account_type": "string", "name": "string", "balance": "number"}
+        },
+        {
+            "name": "transfer_money_tool",
+            "description": "Transfers money between user accounts",
+            "input_schema": {"user_id": "string", "from_account_name": "string", "to_account_name": "string", "amount": "number"}
+        },
+        {
+            "name": "get_transactions_summary_tool",
+            "description": "Provides a summary of user spending",
+            "input_schema": {"user_id": "string", "time_period": "string", "account_name": "string"}
         },
         {
             "name": "search_support_documents",
-            "description": "Searches knowledge base for customer support answers",
-            "input_schema": {
-                "type": "object",
-                "properties": {"user_question": {"type": "string"}},
-                "required": ["user_question"]
-            },
-            "cost_per_call_cents": 2
+            "description": "Searches the knowledge base for customer support",
+            "input_schema": {"user_question": "string"}
         },
         {
-            "name": "create_new_account",
-            "description": "Creates a new bank account for the user",
+            "name": "query_database",
+            "description": "Query the database using direct tools to describe tables or read data",
             "input_schema": {
                 "type": "object",
                 "properties": {
-                    "account_type": {"type": "string", "enum": ["checking", "savings", "credit"]},
-                    "name": {"type": "string"},
-                    "balance": {"type": "number"}
+                    "action": {
+                        "type": "string",
+                        "enum": ["describe", "read"],
+                        "description": "Either 'describe' to get table structure or 'read' to query data"
+                    },
+                    "table_name": {
+                        "type": "string",
+                        "description": "Name of the table (required for 'describe' action)"
+                    },
+                    "schema": {
+                        "type": "string",
+                        "description": "Schema name (default: 'dbo')"
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "SELECT SQL query (required for 'read' action)"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum rows to return (1-1000, default: 100)"
+                    }
                 },
-                "required": ["account_type", "name"]
+                "required": ["action"]
             },
-            "cost_per_call_cents": 0
-        },
-        {
-            "name": "transfer_money",
-            "description": "Transfers money between accounts or to external accounts",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "from_account_name": {"type": "string"},
-                    "to_account_name": {"type": "string"},
-                    "amount": {"type": "number"},
-                    "to_external_details": {"type": "object"}
-                },
-                "required": ["from_account_name", "amount"]
-            },
-            "cost_per_call_cents": 0
+            "cost_per_call_cents": 1
         }
+
+
     ]
     
-    for tool_data in tools_data:
-        existing_tool = ToolDefinition.query.filter_by(name=tool_data["name"]).first()
-        if not existing_tool:
-            tool_def = ToolDefinition(**tool_data)
-            db.session.add(tool_def)
+    for tool_data in tools:
+        existing = ToolDefinition.query.filter_by(name=tool_data["name"]).first()
+        if not existing:
+            tool = ToolDefinition(
+                name=tool_data["name"],
+                description=tool_data["description"],
+                input_schema=tool_data["input_schema"]
+            )
+            db.session.add(tool)
     
     db.session.commit()
+    print("Multi-agent tool definitions initialized")
+
+model_name = os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4.1") # Fallback to gpt-4.1 if not set
 
 def initialize_agent_definitions():
-    """Initialize agent definitions in the database"""
-    agents_data = [
-                {
-            "name": "banking_agent_v1",
-            "description": "A customer support banking agent to help answer questions about their account and other general banking inquiries.",
-            "llm_config": {
-                "model": "gpt-4.1",
-                "rate_limit": 50,
-                "token_limit": 1000
-            },
-            "prompt_template": "You are a banking assistant. Answer the user's questions about their bank accounts."
+    """Initialize agent definitions for multi-agent banking system"""
+    agents = [
+        {
+            "name": "account_agent", 
+            "description": "Specialized in account management operations",
+            "llm_config": {"model": "gpt-4.1", "temperature": 0.1},
+            "prompt_template": "You are an Account Management Agent for a banking system."
+        },
+        {
+            "name": "transaction_agent",
+            "description": "Specialized in transaction operations",
+            "llm_config": {"model": "gpt-4.1", "temperature": 0.1},
+            "prompt_template": "You are a Transaction Agent for a banking system."
+        },
+        {
+            "name": "support_agent",
+            "description": "Specialized in customer support",
+            "llm_config": {"model": "gpt-4.1", "temperature": 0.1},
+            "prompt_template": "You are a Customer Support Agent for a banking system."
         }
-
     ]
     
-    for agent in agents_data:
-        existing_agent = AgentDefinition.query.filter_by(name=agent["name"]).first()
-        if not existing_agent:
-            agent_def = AgentDefinition(**agent)
-            db.session.add(agent_def)
-
+    for agent_data in agents:
+        existing = AgentDefinition.query.filter_by(name=agent_data["name"]).first()
+        if not existing:
+            agent = AgentDefinition(
+                name=agent_data["name"],
+                description=agent_data["description"],
+                llm_config=agent_data["llm_config"],
+                prompt_template=agent_data["prompt_template"]
+            )
+            db.session.add(agent)
+    
     db.session.commit()
+    print("Multi-agent definitions initialized")

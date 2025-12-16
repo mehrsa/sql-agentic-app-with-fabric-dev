@@ -1,5 +1,6 @@
 azure-core
 azure-identity
+Faker
 Flask
 flask-cors
 Flask-SQLAlchemy
@@ -10,3 +11,8 @@ langgraph
 pyodbc
 python-dateutil
 python-dotenv
+pydantic
+mcp
+gunicorn
+Werkzeug
+azure-identity
