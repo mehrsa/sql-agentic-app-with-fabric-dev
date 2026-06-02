@@ -1,5 +1,4 @@
 azure-core
-azure-identity
 Faker
 Flask
 flask-cors
@@ -16,3 +15,7 @@ mcp
 gunicorn
 Werkzeug
 azure-identity
+azure-eventhub==5.11.5
+ipykernel
+azure-cosmos
+requests

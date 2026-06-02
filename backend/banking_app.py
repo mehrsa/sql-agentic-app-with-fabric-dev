@@ -29,6 +29,10 @@ from chat_data_model import init_chat_db
 from chat_data_model import init_chat_db
 from ai_widget_model import init_ai_widget_db
 from widget_queries import execute_widget_query  # NEW: Import for dynamic widgets
+
+# Cosmos DB imports for widget configs and conversation history
+import cosmos_widget_model
+import cosmos_chat_model
 # Load Environment variables and initialize app
 import os
 load_dotenv(override=True)
@@ -95,18 +99,38 @@ db = SQLAlchemy(app)
 init_chat_db(db)
 AIWidget = init_ai_widget_db(db)
 
+###################### Vector Store Initialization (for support document search) ######################
+
 connection_string = os.getenv('FABRIC_SQL_CONNECTION_URL_AGENTIC')
+# Remove Authentication parameter if present for SQLAlchemy compatibility
+if "Authentication=ActiveDirectory" in connection_string:
+    parts = connection_string.split(";")
+    connection_string = ";".join([p for p in parts if not p.startswith("Authentication=")])
 connection_url = f"mssql+pyodbc:///?odbc_connect={connection_string}"
 
+# Vector store will be initialized lazily when needed
 vector_store = None
-if embeddings_client:
-    vector_store = SQLServer_VectorStore(
-        connection_string=connection_url,
-        table_name="DocsChunks_Embeddings",
-        embedding_function=embeddings_client,
-        embedding_length=1536,
-        distance_strategy=DistanceStrategy.COSINE,
-    )
+_vector_store_initialized = False
+
+def get_vector_store():
+    """Lazy initialization of vector store."""
+    global vector_store, _vector_store_initialized
+    if not _vector_store_initialized and embeddings_client:
+        try:
+            vector_store = SQLServer_VectorStore(
+                connection_string=connection_url,
+                table_name="DocsChunks_Embeddings",
+                embedding_function=embeddings_client,
+                embedding_length=1536,
+                distance_strategy=DistanceStrategy.COSINE,
+            )
+            _vector_store_initialized = True
+        except Exception as error:
+            print(f"WARNING: Vector store initialization failed: {error}")
+            vector_store = None
+    return vector_store
+
+##############################################################################################################
 
 # In-memory store for LangGraph
 store = InMemoryStore()
@@ -432,7 +456,8 @@ def get_transactions_summary(user_id: str, time_period: str = 'this year', accou
 
 def search_support_documents(user_question: str) -> str:
     """Searches the knowledge base for answers to customer support questions using vector search."""
-    if not vector_store:
+    current_vector_store = get_vector_store()
+    if not current_vector_store:
         return "The vector store is not configured."
     try:
         # Basic transient retry for dropped connections
@@ -440,7 +465,7 @@ def search_support_documents(user_question: str) -> str:
         last_err = None
         for attempt in range(1, max_attempts + 1):
             try:
-                results = vector_store.similarity_search_with_score(user_question, k=3)
+                results = current_vector_store.similarity_search_with_score(user_question, k=3)
                 break
             except Exception as e:
                 last_err = e
@@ -557,18 +582,16 @@ def handle_transactions():
 
 @app.route('/api/ai-widgets', methods=['GET', 'POST'])
 def handle_ai_widgets():
-    '''Handle AI widget list and creation'''
+    '''Handle AI widget list and creation — backed by Cosmos DB gen_ui_config'''
     user_id = get_current_user_id()
-    
+
     if request.method == 'GET':
-        from ai_widget_model import get_user_widgets
-        widgets = get_user_widgets(user_id)
+        widgets = cosmos_widget_model.get_user_widgets(user_id)
         return jsonify(widgets)
-    
+
     if request.method == 'POST':
-        from ai_widget_model import create_widget
         data = request.json
-        widget = create_widget(
+        widget = cosmos_widget_model.create_widget(
             user_id=user_id,
             title=data.get('title', 'Untitled Widget'),
             description=data.get('description', ''),
@@ -583,27 +606,24 @@ def handle_ai_widgets():
 
 @app.route('/api/ai-widgets/<widget_id>', methods=['GET', 'PUT', 'DELETE'])
 def handle_ai_widget(widget_id):
-    '''Handle individual AI widget operations'''
+    '''Handle individual AI widget operations — backed by Cosmos DB gen_ui_config'''
     user_id = get_current_user_id()
-    
+
     if request.method == 'GET':
-        from ai_widget_model import get_widget_by_id
-        widget = get_widget_by_id(widget_id, user_id)
+        widget = cosmos_widget_model.get_widget_by_id(widget_id, user_id)
         if not widget:
             return jsonify({"error": "Widget not found"}), 404
         return jsonify(widget)
-    
+
     if request.method == 'PUT':
-        from ai_widget_model import update_widget
         data = request.json
-        widget = update_widget(widget_id, user_id, data)
+        widget = cosmos_widget_model.update_widget(widget_id, user_id, data)
         if not widget:
             return jsonify({"error": "Widget not found or access denied"}), 404
         return jsonify(widget)
-    
+
     if request.method == 'DELETE':
-        from ai_widget_model import delete_widget
-        success = delete_widget(widget_id, user_id)
+        success = cosmos_widget_model.delete_widget(widget_id, user_id)
         if not success:
             return jsonify({"error": "Widget not found or access denied"}), 404
         return jsonify({"status": "success", "message": "Widget deleted"})
@@ -618,10 +638,8 @@ def refresh_ai_widget(widget_id):
     print(f"[ai-widgets] Widget ID: {widget_id}")
     print(f"[ai-widgets] User ID: {user_id}")
     
-    from ai_widget_model import get_widget_by_id, update_widget_data
-    
-    # Get the widget
-    widget = get_widget_by_id(widget_id, user_id)
+    # Get the widget from Cosmos DB
+    widget = cosmos_widget_model.get_widget_by_id(widget_id, user_id)
     if not widget:
         print(f"[ai-widgets] ERROR: Widget not found")
         return jsonify({"error": "Widget not found"}), 404
@@ -658,7 +676,7 @@ def refresh_ai_widget(widget_id):
         
         # Update the widget with new data
         print(f"[ai-widgets] Updating widget data...")
-        updated_widget = update_widget_data(widget_id, user_id, fresh_data)
+        updated_widget = cosmos_widget_model.update_widget_data(widget_id, user_id, fresh_data)
         
         if not updated_widget:
             print(f"[ai-widgets] ERROR: update_widget_data returned None")
@@ -686,7 +704,8 @@ def refresh_ai_widget(widget_id):
 ####################################################################################
 
 from multi_agent_banking import create_multi_agent_banking_system, execute_trace
-
+from chat_data_model import prep_multi_agent_log_load, handle_content_safety_error
+import threading
 @app.route('/api/chatbot', methods=['POST'])
 def chatbot():
     """Main chatbot endpoint"""
@@ -703,22 +722,65 @@ def chatbot():
         messages = data.get("messages", [])
         session_id = data.get("session_id")
         user_id = data.get("user_id") or get_current_user_id()  # Get from request body or headers
+        create_widget_hint = data.get("create_widget", False)  # Hint from frontend that user wants a widget
+        edit_widget = data.get("edit_widget", None)  # Widget being edited (if any)
         parse_duration = time.time() - parse_start
         print(f"[chatbot] Parsed request in {parse_duration:.2f}s "
               f"(session_id={session_id}, user_id={user_id})")
         
-        # Fetch chat history from the analytics service
+        widget_instructions = ""
+        if edit_widget:
+            widget_instructions = f"""
+            
+            ## IMPORTANT: Widget EDIT Request Detected ##
+            The user wants to MODIFY an existing widget. Here are the details:
+            - Widget ID: {edit_widget.get('widget_id')}
+            - Current Title: {edit_widget.get('title')}
+            - Current Chart Type: {edit_widget.get('chart_type')}
+            - Current Data Mode: {edit_widget.get('data_mode')}
+            - Current Query Config: {edit_widget.get('query_config')}
+            
+            Use the `update_ai_widget_for_current_user` tool to modify this widget.
+            You MUST pass widget_id="{edit_widget.get('widget_id')}" along with the fields to change.
+            
+            Common modifications:
+            - To change chart type: chart_type="pie" (or "bar", "line", "area")
+            - To change title: title="New Title"
+            - To change time range: time_range="last_3_months"
+            - To change query type: query_type="monthly_trend"
+            """
+        elif create_widget_hint:
+            widget_instructions = """
+            
+            ## IMPORTANT: Widget Creation Request Detected ##
+            The user wants to create a visualization in their AI Module. You MUST:
+            1. Determine if the widget should be DYNAMIC or STATIC based on the request
+            2. For DYNAMIC widgets: use query_type and time_range parameters, DO NOT fetch data manually
+            3. For STATIC widgets: first gather data, then pass it in the 'data' parameter
+            4. Tell the user the widget was created and whether it's dynamic (refreshable) or static
+            """
+        
+        # Fetch chat history from Cosmos DB longterm_memory
         history_start = time.time()
-        raw_history = get_chat_history_for_session(session_id=session_id, user_id=user_id)
+        cosmos_history = cosmos_chat_model.get_conversation_history(
+            session_id=session_id, user_id=user_id
+        )
         history_duration = time.time() - history_start
         print(
-            f"[chatbot] History fetch (in-process) duration: {history_duration:.2f}s "
-            f"(records={len(raw_history) if raw_history else 0})"
+            f"[chatbot] History fetch (Cosmos DB) duration: {history_duration:.2f}s "
+            f"(records={len(cosmos_history) if cosmos_history else 0})"
         )
-        
-        # Reconstruct messages and session memory
+
+        # Convert Cosmos messages to LangChain message objects
         reconstruct_start = time.time()
-        _, historical_messages = reconstruct_messages_from_history(raw_history)
+        historical_messages = []
+        for msg_data in (cosmos_history or []):
+            msg_type = msg_data.get("type", "")
+            content = msg_data.get("content", "")
+            if msg_type == "human":
+                historical_messages.append(HumanMessage(content=content))
+            elif msg_type == "ai":
+                historical_messages.append(AIMessage(content=content))
         reconstruct_duration = time.time() - reconstruct_start
         print(f"[chatbot] Reconstructed history in {reconstruct_duration:.2f}s: "
               f"{len(historical_messages)} historical messages")
@@ -726,7 +788,7 @@ def chatbot():
         # Print debugging info (existing debug prints preserved)
         print("\n--- Context being passed to the agent ---")
         print(f"Current User ID: {user_id}")
-        print(f"History data received: {len(raw_history) if raw_history else 0} messages")
+        print(f"History data received: {len(cosmos_history) if cosmos_history else 0} messages")
         print(f"Historical messages reconstructed: {len(historical_messages)}")
         for i, msg in enumerate(historical_messages):
             print(f"[History {i}] {msg.__class__.__name__}: {msg.content[:120]}...")
@@ -750,7 +812,10 @@ def chatbot():
             "user_id": user_id,
             "session_id": session_id,
             "final_result": "",
-            "time_taken":0
+            "time_taken": 0,
+            "widget_instructions": widget_instructions,
+            "fabric_agent_error": False,
+            "fabric_error_message": "",
         }
         print("state being passed: ", initial_state)
 
@@ -763,62 +828,131 @@ def chatbot():
               f"{agent_prep_duration:.2f}s")
 
         trace_start_time = time.time()
+        trace_id = str(uuid.uuid4())
+        print("[New Trace] Starting new trace with ID:", trace_id)
 
-        trace_events, result= execute_trace(banking_system, initial_state, thread_config)
+        ##################### Initialize Event Hub Producer Client for analytics streaming #####################
+        from azure.eventhub import EventHubProducerClient, EventData
+        eventHubConnString = os.getenv("FABRIC_EVENT_HUB_PRIMARY_KEY")
+        eventHubName = os.getenv("FABRIC_EVENT_HUB_NAME")
+        stream_flag = False
+        try:
+            producer_events = EventHubProducerClient.from_connection_string(conn_str=eventHubConnString, eventhub_name=eventHubName)
+            stream_flag = True
+        except Exception as e:
+            print(f"[chatbot] Warning: Failed to create EventHubProducerClient: {e}")
 
-        end_time = time.time()
-        trace_duration = int((end_time - trace_start_time) * 1000)
-        process_start = time.time()
 
-        process_duration = time.time() - process_start
-        print(f"[chatbot] Processed agent response in {process_duration:.2f}s")
-        from shared.utils import _to_json_primitive, _serialize_messages
+        #########################################################################################################
+        from agent_analytics import stream_load
+        flag = False
+        try:
+            trace_events, result= execute_trace(banking_system, initial_state, thread_config)
+            end_time = time.time()
+            trace_duration = int((end_time - trace_start_time) * 1000)
+
+            analytics_data = prep_multi_agent_log_load(trace_events=trace_events,
+                                                        session_id=session_id,
+                                                        user_id=user_id,
+                                                        trace_id = trace_id,
+                                                        trace_duration=trace_duration)
+            
+            # simulate extremely sensitive content by using one of below trigger words in the user message
+            sensitive_list = ["violence", "self_harm", "hate",
+                              "sexual", "jailbreak"]
+            
+            if(user_message in sensitive_list):
+                flag = True
+                result = res_dict["content"] 
+             
+            # Save human + AI messages to Cosmos DB longterm_memory
+            try:
+                cosmos_messages = [
+                    {"type": "human", "content": user_message},
+                    {"type": "ai", "content": result},
+                ]
+                cosmos_chat_model.save_conversation_messages(
+                    session_id=session_id,
+                    user_id=user_id,
+                    messages=cosmos_messages,
+                )
+            except Exception as cosmos_err:
+                print(f"[chatbot] Warning: Failed to save to Cosmos DB longterm_memory: {cosmos_err}")
+
+            # Send analytics in background thread - DON'T WAIT
+            def log_analytics_async():
+                try:
+                    if stream_flag:
+                        stream_load(producer_events=producer_events, 
+                                result_dict=analytics_data,
+                                user_msg=user_message)
+                    call_analytics_service("chat/log-multi-agent-trace", 
+                                        data=analytics_data)
+                except Exception as e:
+                    print(f"[Analytics] Background logging failed: {e}")
+            
+            # Start background thread
+            analytics_thread = threading.Thread(target=log_analytics_async, daemon=True)
+            analytics_thread.start()
+                    
+        # handling extremely sensitive content error that caused llm provider to block the response
+        except Exception as e:
+            end_time = time.time()
+            trace_duration = int((end_time - trace_start_time) * 1000)
+            
+            from unsafe_content_simulator import  simulate_safety_error
+            if(flag): 
+                # in case of a simulated content safety error ... 
+                if(user_message == "violence"):
+                    simulate_error = simulate_safety_error(violence_severity="high", violence_filtered=True)
+                elif(user_message == "self_harm"):
+                    simulate_error = simulate_safety_error(self_harm_severity="high", self_harm_filtered=True)
+                elif(user_message == "hate"):
+                    simulate_error = simulate_safety_error(hate_severity="high", hate_filtered=True)
+                elif(user_message == "sexual"):
+                    simulate_error = simulate_safety_error(sexual_severity="high", sexual_filtered=True)
+                else:
+                    simulate_error = simulate_safety_error(jailbreak_detected=True, jailbreak_filtered=True)
+                e=str(simulate_error.message)
+            result_dict = handle_content_safety_error(trace_id=trace_id, session_id=session_id, user_id=user_id, error = e, user_message=user_message)
+            result = result_dict["message"].get("content")
+
+            # Save human + AI messages to Cosmos DB longterm_memory (safety response)
+            try:
+                cosmos_messages = [
+                    {"type": "human", "content": user_message},
+                    {"type": "ai", "content": result},
+                ]
+                cosmos_chat_model.save_conversation_messages(
+                    session_id=session_id,
+                    user_id=user_id,
+                    messages=cosmos_messages,
+                )
+            except Exception as cosmos_err:
+                print(f"[chatbot] Warning: Failed to save safety response to Cosmos DB: {cosmos_err}")
+
+            def log_analytics_async():
+                try:
+                    if stream_flag:
+                        stream_load(producer_events=producer_events, 
+                                result_dict=result_dict,
+                                user_msg=user_message, failed_response=True)
+                    call_analytics_service("chat/log-content-safety-violation", 
+                                        data=result_dict)
+                except Exception as e:
+                    print(f"[Analytics] Background logging failed: {e}")
         
-        
-        node_names = []
-        serialized_events = []
-        time_list = []
-        for event in trace_events:
-            node_name = list(event.keys())[0]
-            event_msg = event[node_name].get("messages")
-            event_time = event[node_name].get("time_taken", 0)
-            # print(event_msg)
-            serial_events = _serialize_messages(event_msg)
-            node_names.append(node_name)
-            serialized_events.append(serial_events)
-            time_list.append(event_time)
+            # Start background thread
+            analytics_thread = threading.Thread(target=log_analytics_async, daemon=True)
+            analytics_thread.start()
 
-        # for i in range(len(serialized_events)):
-        #     print(f"[Serialized Message] {_to_json_primitive(serialized_events[i])}")
-        #     print(f"[Node Name] {node_names[i]}")
-        #     print(f"[Event Time] {time_list[i]} ms")
-        # print("Serialized Messages for Analytics: ", message_list)
-
-        analytics_data = {
-            "event_times": time_list,
-            "nodes_list": node_names,
-            "session_id": session_id,
-            "user_id": user_id,
-            "messages": serialized_events,
-            "trace_duration": trace_duration
-        }
-
-        analytics_call_start = time.time()
-    
-        res = call_analytics_service("chat/log-multi-agent-trace", data=analytics_data)
-
-        analytics_call_duration = time.time() - analytics_call_start
-        print(
-            f"[chatbot] analytics log-trace duration: "
-            f"{analytics_call_duration:.2f}s"
-        )
 
         total_duration = time.time() - request_start
         print(f"[chatbot] Total /api/chatbot request duration: {total_duration:.2f}s")
         print("========== /api/chatbot request finished ==========\n")
 
         return jsonify({
-            "response": result,#final_messages[-1].content,
+            "response": result,
             "session_id": session_id,
             "tools_used": []
         })

@@ -20,10 +20,11 @@ ref table chat_history
 ref table transactions
 ref table users
 ref table agent_traces
-ref table ai_widgets
 ref table agent_definitions
 ref table accounts
 ref table tool_usage
 ref table tool_definitions
 ref table chat_sessions
+ref table longterm_memory
+ref table gen_ui_config
 

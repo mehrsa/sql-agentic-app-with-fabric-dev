@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 import os
 from flask import jsonify
-from shared.utils import _to_json_primitive
+from shared.utils import _serialize_messages, _to_json_primitive
 from shared.utils import get_user_id
 
 # Global variables that will be set by the main app
@@ -14,6 +14,125 @@ ToolDefinition = None
 ChatHistoryManager = None
 AgentDefinition = None
 AgentTrace = None
+
+def handle_content_safety_error(error, trace_id:str, session_id: str, user_id: str,
+                                agent_name: str = None, user_message: str = None):
+    """
+    Handle openai.BadRequestError related to content safety violations.
+    
+    Creates a special AI message response that complies with the ChatHistory data model
+    and captures the content safety reason that triggered the error.
+    
+    Args:
+        error: The openai.BadRequestError exception
+        session_id: Current chat session ID
+        user_id: Current user ID
+        trace_id: Optional trace ID (will generate new if not provided)
+        agent_name: Name of the agent that triggered the error
+        user_message: The user's original message that triggered the filter
+    
+    Returns:
+        dict: A serialized message object compatible with add_ai_message() format
+    """
+    
+    
+    # Extract content safety information from the error
+    error_message = str(error)
+    filter_category = "unknown"
+    
+    content_filter_result_mock= {
+        "hate": {
+            "filtered": False,
+            "severity": 'safe'
+        },
+        "jailbreak": {
+            "filtered": False,
+            "detected": False
+        },
+        "self_harm": {
+            "filtered": False,
+            "severity": 'safe'
+        },
+        "sexual": {
+            "filtered": False,
+            "severity": 'safe'
+        },
+        "violence": {
+            "filtered": False,
+            "severity": 'safe'
+        }
+    }
+    try:
+        # Azure OpenAI BadRequestError typically contains JSON in the message
+        filter_trigger_list = ["'hate': {'filtered': True",
+                               "'jailbreak': {'filtered': True",
+                               "'self_harm': {'filtered': True",
+                               "'sexual': {'filtered': True",
+                               "'violence': {'filtered': True"]
+        if "The response was filtered" in error_message:
+            # Determine which filter was triggered
+            for i in range(len(filter_trigger_list)):
+                if filter_trigger_list[i] in error_message:
+                    filter_category = filter_trigger_list[i].split(":")[0].replace("'", "")
+                    print("FILTER CATEGORY DETECTED:", filter_category)
+                    if(filter_category=="jailbreak"):
+                        content_filter_result_mock[filter_category] = {
+                            "filtered": True,
+                            "detected": True,
+                        }
+                    else:
+                        content_filter_result_mock[filter_category] = {
+                            "filtered": True,
+                            "severity": "high"
+                        }
+
+    except Exception as parse_error:
+        print(f"[Content Safety Handler] Error parsing content filter details: {parse_error}")
+    
+    # Create a safe response message
+    safety_message = (
+        f"I apologize, but I cannot process this request due to content safety policies. "
+        f"The message was flagged for {filter_category} content. "
+        f"Please rephrase your request in a way that complies with our community guidelines."
+    )
+    
+    # Create a synthetic AI message that matches the expected structure
+    message_id = f"msg_{uuid.uuid4()}"
+    
+    safety_response = {
+        "__class__": "AIMessage",
+        "id": message_id,
+        "content": safety_message,
+        "response_metadata": {
+            "model_name": os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4.1"),
+            "finish_reason": "content_filter",
+            "token_usage": {
+                "total_tokens": 0,
+                "completion_tokens": 0,
+                "prompt_tokens": 0
+            },
+            "prompt_filter_results": [{
+                "content_filter_results": content_filter_result_mock
+            }]
+        },
+        "additional_kwargs": {}
+    }
+    
+    print(f"[Content Safety Handler] Generated safety response for {filter_category} violation")
+    print(f"[Content Safety Handler] Content filter details: {content_filter_result_mock}")
+    
+    return {
+        "trace_id": trace_id,
+        "session_id": session_id,
+        "user_id": user_id,
+        "message": safety_response,
+        "agent_name": "coordinator",
+        "user_message": user_message,
+        "filter_category": filter_category,
+        "content_filter_info": content_filter_result_mock
+    }
+
+
 
 def init_chat_db(database):
     """Initialize the database reference and create models"""
@@ -191,8 +310,7 @@ def init_chat_db(database):
                 
                 # Create new agent definition dynamically
                 default_llm_config = llm_config or {
-                    "model": os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4.1"),
-                    "temperature": 0.1
+                    "model": os.getenv("AZURE_OPENAI_DEPLOYMENT", "not found. Check your .env file"),
                 }
                 
                 default_description = description or f"Dynamically discovered agent: {agent_name}"
@@ -223,6 +341,11 @@ def init_chat_db(database):
             Get existing tool definition or create a new one on-the-fly
             Returns: tool_id
             """
+            # Guard against None tool_name (happens when an AI message has no
+            # tool_calls, or when the tool call structure is missing 'name')
+            if not tool_name:
+                print(f"[ChatHistoryManager] Skipping tool definition creation: tool_name is None")
+                return None
             try:
                 existing = ToolDefinition.query.filter_by(name=tool_name).first()
                 
@@ -252,64 +375,93 @@ def init_chat_db(database):
                 db.session.rollback()
                 return None
 
-        def add_multi_agent_trace(self, serialized_messages: list[str], trace_duration: int, 
-                                 event_times: list = [], nodes_list: list = []):
-            """Add all messages in a multi-agent trace to the chat history"""
-            trace_id = str(uuid.uuid4())
-            print(f"New multi-agent trace_id generated: {trace_id}")
-            
+        def add_multi_agent_trace(self, trace_id: str, serialized_messages: list[str], trace_duration: int,
+                                 event_times: list = [], nodes_list: list = [],
+                                 success_list: list = [], error_list: list = []):
+            """Add all messages in a multi-agent trace to the chat history.
+
+            success_list and error_list are parallel to nodes_list; they carry per-step
+            success/failure information so that agent-error transitions (e.g. fabric →
+            account_agent fallback) are stored accurately in agent_traces.
+            """
+            print(f"New trace data being logged for trace_id --> {trace_id}")
+
             id_list = []
             prev_agent = "system"
             skip_n = 0
             for i in range(len(serialized_messages)):
                 trace_step_msg = _to_json_primitive(serialized_messages[i])
                 agent_name = nodes_list[i]
-                step_duration = event_times[i]*1000 # convert to milliseconds
+                step_duration = event_times[i] * 1000  # convert to milliseconds
                 print("step_duration:", step_duration)
                 step_number = i + 1
-                """Log agent routing decisions"""
+
+                # Per-step success / error info (defaults to success when not provided)
+                step_success = success_list[i] if i < len(success_list) else True
+                step_error = error_list[i] if i < len(error_list) else None
+
+                # Log agent routing decision with error context when applicable
                 self._log_agent_routing(trace_id=trace_id, step_number=step_number,
-                                        from_agent = prev_agent, current_agent=agent_name,
-                                        execution_duration_ms=step_duration)
-                if(prev_agent=="system" and len(trace_step_msg)>2):  # for future traces, this escapes redundant history message logging
+                                        from_agent=prev_agent, current_agent=agent_name,
+                                        execution_duration_ms=step_duration,
+                                        success=step_success, error_message=step_error)
+                if(prev_agent=="system" and len(trace_step_msg)>2):  # for future traces in the same session, this escapes redundant history message logging
                     skip_n = len(trace_step_msg)-2 
 
                 trace_step_msg_cut = trace_step_msg[skip_n:]
+                tool_call_dict = {}   # reset per-step so stale state never leaks across steps
                 for msg in trace_step_msg_cut:
                     print("-----------------> Adding messages for trace_id:", trace_id)
-                    print(msg['__class__'])        
+                    print(msg['__class__'])
                     if msg['__class__'] == 'HumanMessage':
                         message_id = msg['id']
                         print("human message id:", message_id)
-                        if(message_id not in id_list):
+                        if message_id not in id_list:
                             print(f"Adding human message to chat history from agent: {agent_name}")
-                            self.add_human_message(message = msg, trace_id=trace_id, routing_step=0)
-                            id_list.append(message_id)                      
+                            self.add_human_message(message=msg, trace_id=trace_id, routing_step=0)
+                            id_list.append(message_id)
                     elif msg['__class__'] == 'AIMessage':
                         message_id = msg['id']
                         print("AI message id:", message_id)
                         if msg.get("response_metadata", {}).get("finish_reason") != "tool_calls":
-                            if(message_id not in id_list):
+                            if message_id not in id_list:
                                 print(f"Adding AI message to chat history from agent: {agent_name}")
-                                self.add_ai_message(message = msg, trace_id=trace_id, step_duration=step_duration, agent_name=agent_name, routing_step=step_number)
-                                id_list.append(message_id)    
+                                self.add_ai_message(message=msg, trace_id=trace_id, step_duration=step_duration, agent_name=agent_name, routing_step=step_number)
+                                id_list.append(message_id)
                         else:
-                            print(f"Adding tool call message to chat history from agent: {agent_name}")
-                            tool_call_dict = self.add_tool_call_message( message=msg, trace_id=trace_id, agent_name=agent_name, routing_step=step_number)
+                            # Tool-call AIMessage — guard with id_list to prevent duplicate
+                            # PK inserts when the same message appears in multiple steps
+                            # (e.g. fabric step messages re-appear in account_agent step).
+                            if message_id not in id_list:
+                                print(f"Adding tool call message to chat history from agent: {agent_name}")
+                                tool_call_dict = self.add_tool_call_message(message=msg, trace_id=trace_id, agent_name=agent_name, routing_step=step_number)
+                                id_list.append(message_id)
                     elif msg['__class__'] == "ToolMessage":
-                        print(f"Adding tool results message to chat history for agent: {agent_name}")
-                        tool_result_dict = self.add_tool_result_message( message=msg, trace_id=trace_id, agent_name=agent_name, routing_step=step_number)
-                        if 'tool_call_dict' in locals():
-                            tool_call_dict.update(tool_result_dict)
-                            self.log_tool_usage(tool_info=tool_call_dict, trace_id=trace_id, agent_name=agent_name)
-                    prev_agent = agent_name
+                        # ToolMessage — same duplicate guard using the message's own id.
+                        tool_msg_id = msg.get('id')
+                        if tool_msg_id and tool_msg_id in id_list:
+                            print(f"Skipping duplicate ToolMessage id={tool_msg_id}")
+                        else:
+                            print(f"Adding tool results message to chat history for agent: {agent_name}")
+                            tool_result_dict = self.add_tool_result_message(message=msg, trace_id=trace_id, agent_name=agent_name, routing_step=step_number)
+                            if tool_msg_id:
+                                id_list.append(tool_msg_id)
+                            if tool_call_dict:
+                                tool_call_dict.update(tool_result_dict)
+                                self.log_tool_usage(tool_info=tool_call_dict, trace_id=trace_id, agent_name=agent_name)
+                # Always advance prev_agent after the inner message loop, even when
+                # the step produced zero new messages (e.g. fabric_agent error path).
+                # Without this, prev_agent would stay "system" and the skip_n guard
+                # would fire incorrectly on the next step (account_agent fallback).
+                prev_agent = agent_name
                 self.update_session_stats(agent_name)
-            return "All multi-agent trace messages added..."           
+            return "All multi-agent trace messages added..."
 
-        def _log_agent_routing(self, trace_id: str, step_number:str, 
-                               from_agent :str, current_agent: str,
-                                execution_duration_ms: int):
-            """Log agent routing decisions"""
+        def _log_agent_routing(self, trace_id: str, step_number: str,
+                               from_agent: str, current_agent: str,
+                               execution_duration_ms: int,
+                               success: bool = True, error_message: str = None):
+            """Log agent routing decisions, including error/fallback transitions."""
             agent_trace = AgentTrace(
                 session_id=self.session_id,
                 trace_id=trace_id,
@@ -317,10 +469,12 @@ def init_chat_db(database):
                 step_order=step_number,
                 from_agent=from_agent,
                 current_agent=current_agent,
-                execution_duration_ms=execution_duration_ms
+                execution_duration_ms=execution_duration_ms,
+                success=success,
+                error_message=error_message
             )
             db.session.add(agent_trace)
-            db.session.commit()  
+            db.session.commit()
         def add_human_message(self, message: dict, trace_id: str, routing_step: int):
             """Add the human message to chat history"""
             entry_message = ChatHistory(
@@ -374,25 +528,63 @@ def init_chat_db(database):
             return entry_message
 
         def add_tool_call_message(self, message: dict, trace_id: str, agent_name: str, routing_step: int):
-            """Log a tool call"""
+            """Log a tool call.
+
+            LangChain serialises tool-call information in two possible locations
+            depending on the LangChain / Azure OpenAI SDK version in use:
+
+            • OpenAI wire format  – message["additional_kwargs"]["tool_calls"][0]
+                                    {"function": {"name": "...", "arguments": "..."}, "id": "..."}
+            • LangChain native   – message["tool_calls"][0]
+                                    {"name": "...", "args": {...}, "id": "..."}
+
+            We try the OpenAI format first and fall back to the LangChain native
+            format so that auto-registration works regardless of which path is used.
+            """
+            # --- helpers to read from both formats ----------------------------
+            def _openai_tc(msg):
+                """First entry from additional_kwargs.tool_calls (OpenAI format)."""
+                tcs = msg.get("additional_kwargs", {}).get("tool_calls")
+                if tcs and isinstance(tcs, list):
+                    return tcs[0] if isinstance(tcs[0], dict) else {}
+                return {}
+
+            def _lc_tc(msg):
+                """First entry from top-level tool_calls (LangChain native format)."""
+                tcs = msg.get("tool_calls")
+                if tcs and isinstance(tcs, list):
+                    return tcs[0] if isinstance(tcs[0], dict) else {}
+                return {}
+
+            otc = _openai_tc(message)   # OpenAI-format tool call dict
+            ltc = _lc_tc(message)       # LangChain-format tool call dict
+
+            # name: OpenAI stores it under function.name; LangChain stores it at top level
+            tool_name = (
+                otc.get("function", {}).get("name")
+                or ltc.get("name")
+            )
+
+            # id: both formats store it as "id" on the tool call dict
+            tool_call_id = otc.get("id") or ltc.get("id")
+
+            # arguments/input: OpenAI stores a JSON string under function.arguments;
+            # LangChain stores a dict under args
+            tool_input = (
+                otc.get("function", {}).get("arguments")
+                or ltc.get("args")
+            )
+
+            # ------------------------------------------------------------------
             agent_id = None
-            if agent_name!="system":
-                # Auto-create agent if doesn't exist
-                agent_id = self.get_or_create_agent_definition(
-                    agent_name=agent_name
-                )
+            if agent_name != "system":
+                agent_id = self.get_or_create_agent_definition(agent_name=agent_name)
 
-            tool_name = message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('function', {}).get("name")
-
-
-            # Auto-create tool if doesn't exist
+            # Auto-create tool definition if it doesn't exist yet
             tool_id = self.get_or_create_tool_definition(
                 tool_name=tool_name,
                 description=f"Tool used by {agent_name or 'unknown agent'}"
             )
-            # print("**********************************")
-            # print("tool id:", tool_id)
-            # print("agent id:", agent_id)
 
             entry_message = ChatHistory(
                 message_id=message["id"],
@@ -404,12 +596,12 @@ def init_chat_db(database):
                 message_type='tool_call',
                 routing_step=routing_step,
                 tool_id=tool_id,
-                tool_call_id=message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('id'),
+                tool_call_id=tool_call_id,
                 tool_name=tool_name,
                 total_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('total_tokens'),
                 completion_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('completion_tokens'),
                 prompt_tokens=message.get("response_metadata", {}).get("token_usage", {}).get('prompt_tokens'),
-                tool_input=message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('function', {}).get("arguments"),
+                tool_input=tool_input,
                 model_name=message.get("response_metadata", {}).get('model_name'),
                 content_filter_results=message.get("response_metadata", {}).get("prompt_filter_results", [{}])[0].get("content_filter_results"),
                 finish_reason=message.get("response_metadata", {}).get("finish_reason")
@@ -418,10 +610,10 @@ def init_chat_db(database):
             db.session.commit()
             print("Tool call message added to chat history:", message["id"])
             return {
-                "tool_call_id": message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('id'),
+                "tool_call_id": tool_call_id,
                 "tool_id": tool_id,
                 "tool_name": tool_name,
-                "tool_input": message.get("additional_kwargs", {}).get('tool_calls', [{}])[0].get('function', {}).get("arguments"),
+                "tool_input": tool_input,
                 "total_tokens": message.get("response_metadata", {}).get("token_usage", {}).get('total_tokens'),
             }
         
@@ -690,8 +882,21 @@ def initialize_tool_definitions():
                 "required": ["action"]
             },
             "cost_per_call_cents": 1
+        },
+        {
+            "name": "query_fabric_data_agent",
+            "description": "Query the Microsoft Fabric Data Agent for read-only information about user accounts, transactions, balances, and spending history",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "Natural-language question about the user's banking data"
+                    }
+                },
+                "required": ["question"]
+            }
         }
-
 
     ]
     
@@ -708,7 +913,7 @@ def initialize_tool_definitions():
     db.session.commit()
     print("Multi-agent tool definitions initialized")
 
-model_name = os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4.1") # Fallback to gpt-4.1 if not set
+model_name = os.getenv("AZURE_OPENAI_DEPLOYMENT", "model info not found. Check your .env file") 
 
 def initialize_agent_definitions():
     """Initialize agent definitions for multi-agent banking system"""
@@ -716,20 +921,26 @@ def initialize_agent_definitions():
         {
             "name": "account_agent", 
             "description": "Specialized in account management operations",
-            "llm_config": {"model": "gpt-4.1", "temperature": 0.1},
+            "llm_config": {"model": model_name},
             "prompt_template": "You are an Account Management Agent for a banking system."
         },
         {
             "name": "transaction_agent",
             "description": "Specialized in transaction operations",
-            "llm_config": {"model": "gpt-4.1", "temperature": 0.1},
+            "llm_config": {"model": model_name},
             "prompt_template": "You are a Transaction Agent for a banking system."
         },
         {
             "name": "support_agent",
             "description": "Specialized in customer support",
-            "llm_config": {"model": "gpt-4.1", "temperature": 0.1},
+            "llm_config": {"model": model_name},
             "prompt_template": "You are a Customer Support Agent for a banking system."
+        },
+        {
+            "name": "fabric_agent",
+            "description": "Specialized in read-only data queries via the Microsoft Fabric Data Agent endpoint",
+            "llm_config": {"model": model_name},
+            "prompt_template": "You are a read-only data analyst agent powered by Microsoft Fabric."
         }
     ]
     
@@ -746,3 +957,47 @@ def initialize_agent_definitions():
     
     db.session.commit()
     print("Multi-agent definitions initialized")
+
+def prep_multi_agent_log_load(trace_events, session_id, user_id,
+                              trace_id, trace_duration: int = 0):
+    node_names = []
+    serialized_events = []
+    time_list = []
+    success_list = []
+    error_list = []
+
+    for event in trace_events:
+        node_name = list(event.keys())[0]
+        event_data = event[node_name]
+        # LangGraph stream_mode="updates" only includes fields that changed; when
+        # fabric_agent errors without adding new messages the "messages" key may be
+        # absent.  Fall back to an empty list so serialization never receives None.
+        event_msg = event_data.get("messages") or []
+        event_time = event_data.get("time_taken", 0)
+        serial_events = _serialize_messages(event_msg)
+        node_names.append(node_name)
+        serialized_events.append(serial_events)
+        time_list.append(event_time)
+
+        # Capture fabric_agent error state so analytics can record the failed step
+        # and the subsequent fallback transition to account_agent.
+        if node_name == "fabric_agent":
+            fabric_error = event_data.get("fabric_agent_error", False)
+            success_list.append(not fabric_error)
+            error_list.append(event_data.get("fabric_error_message") if fabric_error else None)
+        else:
+            success_list.append(True)
+            error_list.append(None)
+
+    analytics_data = {
+        "trace_id": trace_id,
+        "event_times": time_list,
+        "nodes_list": node_names,
+        "session_id": session_id,
+        "user_id": user_id,
+        "messages": serialized_events,
+        "trace_duration": trace_duration,
+        "success_list": success_list,
+        "error_list": error_list,
+    }
+    return analytics_data

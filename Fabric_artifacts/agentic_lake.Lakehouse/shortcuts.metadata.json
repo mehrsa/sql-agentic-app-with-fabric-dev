@@ -6,7 +6,7 @@
       "type": "OneLake",
       "oneLake": {
         "path": "Tables/dbo/users",
-        "itemId": "c91da76f-8f7a-ab41-4832-b16b4022af76",
+        "itemId": "35fad3ec-f95a-87e5-435e-e81d13cb5ae1",
         "workspaceId": "00000000-0000-0000-0000-000000000000",
         "artifactType": "SQLDbNative"
       }
@@ -19,7 +19,7 @@
       "type": "OneLake",
       "oneLake": {
         "path": "Tables/dbo/transactions",
-        "itemId": "c91da76f-8f7a-ab41-4832-b16b4022af76",
+        "itemId": "35fad3ec-f95a-87e5-435e-e81d13cb5ae1",
         "workspaceId": "00000000-0000-0000-0000-000000000000",
         "artifactType": "SQLDbNative"
       }
@@ -32,7 +32,7 @@
       "type": "OneLake",
       "oneLake": {
         "path": "Tables/dbo/tool_usage",
-        "itemId": "c91da76f-8f7a-ab41-4832-b16b4022af76",
+        "itemId": "35fad3ec-f95a-87e5-435e-e81d13cb5ae1",
         "workspaceId": "00000000-0000-0000-0000-000000000000",
         "artifactType": "SQLDbNative"
       }
@@ -45,9 +45,35 @@
       "type": "OneLake",
       "oneLake": {
         "path": "Tables/dbo/tool_definitions",
-        "itemId": "c91da76f-8f7a-ab41-4832-b16b4022af76",
+        "itemId": "35fad3ec-f95a-87e5-435e-e81d13cb5ae1",
         "workspaceId": "00000000-0000-0000-0000-000000000000",
         "artifactType": "SQLDbNative"
+      }
+    }
+  },
+  {
+    "name": "longterm_memory",
+    "path": "/Tables",
+    "target": {
+      "type": "OneLake",
+      "oneLake": {
+        "path": "Tables/agentic_cosmos_db/longterm_memory",
+        "itemId": "87fcaa33-7ad6-b4ca-4394-25e7ce7118b7",
+        "workspaceId": "00000000-0000-0000-0000-000000000000",
+        "artifactType": "CosmosDB"
+      }
+    }
+  },
+  {
+    "name": "gen_ui_config",
+    "path": "/Tables",
+    "target": {
+      "type": "OneLake",
+      "oneLake": {
+        "path": "Tables/agentic_cosmos_db/gen_ui_config",
+        "itemId": "87fcaa33-7ad6-b4ca-4394-25e7ce7118b7",
+        "workspaceId": "00000000-0000-0000-0000-000000000000",
+        "artifactType": "CosmosDB"
       }
     }
   },
@@ -58,7 +84,7 @@
       "type": "OneLake",
       "oneLake": {
         "path": "Tables/dbo/chat_sessions",
-        "itemId": "c91da76f-8f7a-ab41-4832-b16b4022af76",
+        "itemId": "35fad3ec-f95a-87e5-435e-e81d13cb5ae1",
         "workspaceId": "00000000-0000-0000-0000-000000000000",
         "artifactType": "SQLDbNative"
       }
@@ -71,20 +97,7 @@
       "type": "OneLake",
       "oneLake": {
         "path": "Tables/dbo/chat_history",
-        "itemId": "c91da76f-8f7a-ab41-4832-b16b4022af76",
-        "workspaceId": "00000000-0000-0000-0000-000000000000",
-        "artifactType": "SQLDbNative"
-      }
-    }
-  },
-  {
-    "name": "ai_widgets",
-    "path": "/Tables",
-    "target": {
-      "type": "OneLake",
-      "oneLake": {
-        "path": "Tables/dbo/ai_widgets",
-        "itemId": "c91da76f-8f7a-ab41-4832-b16b4022af76",
+        "itemId": "35fad3ec-f95a-87e5-435e-e81d13cb5ae1",
         "workspaceId": "00000000-0000-0000-0000-000000000000",
         "artifactType": "SQLDbNative"
       }
@@ -97,7 +110,7 @@
       "type": "OneLake",
       "oneLake": {
         "path": "Tables/dbo/agent_traces",
-        "itemId": "c91da76f-8f7a-ab41-4832-b16b4022af76",
+        "itemId": "35fad3ec-f95a-87e5-435e-e81d13cb5ae1",
         "workspaceId": "00000000-0000-0000-0000-000000000000",
         "artifactType": "SQLDbNative"
       }
@@ -110,7 +123,7 @@
       "type": "OneLake",
       "oneLake": {
         "path": "Tables/dbo/agent_definitions",
-        "itemId": "c91da76f-8f7a-ab41-4832-b16b4022af76",
+        "itemId": "35fad3ec-f95a-87e5-435e-e81d13cb5ae1",
         "workspaceId": "00000000-0000-0000-0000-000000000000",
         "artifactType": "SQLDbNative"
       }
@@ -123,7 +136,7 @@
       "type": "OneLake",
       "oneLake": {
         "path": "Tables/dbo/accounts",
-        "itemId": "c91da76f-8f7a-ab41-4832-b16b4022af76",
+        "itemId": "35fad3ec-f95a-87e5-435e-e81d13cb5ae1",
         "workspaceId": "00000000-0000-0000-0000-000000000000",
         "artifactType": "SQLDbNative"
       }
